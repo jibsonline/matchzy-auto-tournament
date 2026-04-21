@@ -132,6 +132,12 @@
       "serverCreated": "Server created successfully",
       "serverDeleted": "Server deleted successfully"
     },
+    "warnings": {
+      "pluginNotLoaded": "RCON OK, but MatchZy didn't respond (plugin not loaded on the server). You can still save this server — tournament features will activate once MatchZy loads.",
+      "webhookNotConfigured": "RCON OK. Webhook verification skipped: set Settings → Webhook URL so servers can post events back. You can still save this server.",
+      "serverTokenMissing": "RCON OK. Webhook verification skipped: SERVER_TOKEN is not set on the MAT API. You can still save this server.",
+      "webhookTimeout": "RCON OK, but the server didn't post back to the webhook within 5s. Check that the CS2 host can reach Settings → Webhook URL and that MatchZy is loaded. You can still save this server."
+    },
     "buttons": {
       "deleteServer": "Delete Server",
       "cancel": "Cancel",

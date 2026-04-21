@@ -24,6 +24,26 @@ import type { Server as ApiServer } from '../../types/api.types';
 import ConfirmDialog from './ConfirmDialog';
 import { useTranslation } from 'react-i18next';
 
+type WebhookTestReason =
+  | 'ok'
+  | 'plugin_missing'
+  | 'webhook_not_configured'
+  | 'server_token_missing'
+  | 'timeout'
+  | 'rcon_error';
+
+interface TestConnectionResponse {
+  success: boolean;
+  error?: string;
+  serverCanReachApi?: boolean;
+  webhook?: {
+    attempted: boolean;
+    reachable: boolean;
+    reason: WebhookTestReason;
+    rconReply?: string;
+  };
+}
+
 interface ServerModalProps {
   open: boolean;
   server: ApiServer | null;
@@ -46,7 +66,7 @@ const slugifyServerName = (name: string): string => {
 };
 
 export default function ServerModal({ open, server, servers, onClose, onSave }: ServerModalProps) {
-  const { showSuccess, showError } = useSnackbar();
+  const { showSuccess, showError, showWarning } = useSnackbar();
   const [name, setName] = useState('');
   const [host, setHost] = useState('');
   const [port, setPort] = useState('27015');
@@ -212,23 +232,44 @@ export default function ServerModal({ open, server, servers, onClose, onSave }: 
     setError('');
     setChecking(true);
     try {
-      const result = await api.post<{ success: boolean; error?: string; serverCanReachApi?: boolean }>(
-        '/api/rcon/test-connection',
-        {
-          host: host.trim(),
-          port: portNum,
-          password: password.trim(),
-          name: name.trim() || `Test ${host.trim()}:${portNum}`,
-        }
-      );
-      if (result.success) {
-        if (result.serverCanReachApi === true) {
-          showSuccess(t('serverModal.success.connectivityOk'));
-        } else {
-          showError(t('serverModal.errors.rconReachableApiUnreachable'));
-        }
-      } else {
+      const result = await api.post<TestConnectionResponse>('/api/rcon/test-connection', {
+        host: host.trim(),
+        port: portNum,
+        password: password.trim(),
+        name: name.trim() || `Test ${host.trim()}:${portNum}`,
+      });
+
+      if (!result.success) {
         showError(result.error || t('serverModal.errors.serverOffline'));
+        return;
+      }
+
+      // RCON half succeeded; classify the webhook (Server -> API) half for a
+      // meaningful toast. We use warning (not error) for all partial-success
+      // cases because the server IS reachable — the user can still save it
+      // and use RCON-only features right away.
+      const reason: WebhookTestReason = result.webhook?.reason ?? (
+        result.serverCanReachApi ? 'ok' : 'timeout'
+      );
+
+      switch (reason) {
+        case 'ok':
+          showSuccess(t('serverModal.success.connectivityOk'));
+          break;
+        case 'plugin_missing':
+          showWarning(t('serverModal.warnings.pluginNotLoaded'));
+          break;
+        case 'webhook_not_configured':
+          showWarning(t('serverModal.warnings.webhookNotConfigured'));
+          break;
+        case 'server_token_missing':
+          showWarning(t('serverModal.warnings.serverTokenMissing'));
+          break;
+        case 'timeout':
+        case 'rcon_error':
+        default:
+          showWarning(t('serverModal.warnings.webhookTimeout'));
+          break;
       }
     } catch (err) {
       const e = err as { response?: { data?: { error?: string } }; message?: string };

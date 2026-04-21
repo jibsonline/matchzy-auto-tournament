@@ -63,8 +63,52 @@ router.get('/test', async (_req: Request, res: Response) => {
 
 /**
  * POST /api/rcon/test-connection
- * Test RCON connection to a server without requiring it to be saved
+ * Test RCON connection to a server without requiring it to be saved.
+ *
+ * Response shape (successful RCON):
+ * {
+ *   success: true,
+ *   serverCanReachApi: boolean,           // legacy: mirrors webhook.reachable
+ *   webhook: {
+ *     attempted: boolean,                 // false => skipped (not configured)
+ *     reachable: boolean,                 // true only if css_te event arrived
+ *     reason: 'ok' | 'plugin_missing'     // why the webhook half ended up in this state
+ *           | 'webhook_not_configured'
+ *           | 'server_token_missing'
+ *           | 'timeout'
+ *           | 'rcon_error',
+ *     rconReply?: string,                 // raw server reply to css_te (for debugging)
+ *   }
+ * }
+ *
+ * The three UI-visible outcomes are:
+ *   - reason='ok'                     -> green success ("bi-directional verified")
+ *   - reason='plugin_missing'         -> yellow warning ("RCON OK, MatchZy not loaded")
+ *   - other reasons                   -> yellow warning with specific hint
+ * and success:false -> red error as before.
  */
+type WebhookTestReason =
+  | 'ok'
+  | 'plugin_missing'
+  | 'webhook_not_configured'
+  | 'server_token_missing'
+  | 'timeout'
+  | 'rcon_error';
+
+interface WebhookTestResult {
+  attempted: boolean;
+  reachable: boolean;
+  reason: WebhookTestReason;
+  rconReply?: string;
+}
+
+// MatchZy/CSS returns a reply that looks like: "Unknown command 'css_te'" or
+// "Unknown command: css_te" when a command is not registered. We detect both.
+function looksLikeUnknownCommand(reply: unknown): boolean {
+  if (typeof reply !== 'string') return false;
+  return /unknown\s+command/i.test(reply);
+}
+
 router.post('/test-connection', async (req: Request, res: Response) => {
   try {
     const { host, port, password, name } = req.body;
@@ -86,48 +130,80 @@ router.post('/test-connection', async (req: Request, res: Response) => {
 
     // Test RCON connection first (API -> Server)
     const rconResult = await rconService.testConnectionByParams(host, portNum, password, name);
-    
+
     // If RCON failed, return early (can't test server->API if we can't reach server)
     if (!rconResult.success) {
       return res.status(400).json({
         ...rconResult,
         serverCanReachApi: false,
+        webhook: {
+          attempted: false,
+          reachable: false,
+          reason: 'rcon_error',
+        } satisfies WebhookTestResult,
       });
     }
 
-    // RCON successful - now test if server can reach API (Server -> API)
-    // Use a temporary server ID based on host:port for test event tracking
+    // RCON successful - now test if server can reach API (Server -> API).
+    // We classify the outcome so the UI can distinguish "plugin missing" from
+    // "webhook not configured" from "server silently didn't call back".
     const tempServerId = `test_${host.replace(/\./g, '_')}_${portNum}`;
-    let serverCanReachApi = false;
+    const webhook: WebhookTestResult = {
+      attempted: false,
+      reachable: false,
+      reason: 'timeout',
+    };
 
+    // Resolve the webhook base URL from settings (may throw if not configured).
+    let baseUrl: string | null = null;
     try {
-      const baseUrl = await getWebhookBaseUrl(req);
-      const serverToken = process.env.SERVER_TOKEN || '';
+      baseUrl = await getWebhookBaseUrl(req);
+    } catch (webhookError) {
+      log.debug(`Webhook URL not configured; skipping server->API test for ${host}:${portNum}`, {
+        error: webhookError,
+      });
+      webhook.reason = 'webhook_not_configured';
+    }
 
-      if (serverToken) {
-        // Configure webhook URL so server can send test events back
-        const webhookCommands = getMatchZyWebhookCommands(baseUrl, serverToken, tempServerId);
-        const testClient = new Rcon({
-          host,
-          port: portNum,
-          password,
-          timeout: 5000,
-        });
+    const serverToken = process.env.SERVER_TOKEN || '';
+    if (baseUrl && !serverToken) {
+      log.debug(`SERVER_TOKEN not set, skipping server->API test for ${host}:${portNum}`);
+      webhook.reason = 'server_token_missing';
+    }
 
-        try {
-          await testClient.connect();
-          
-          // Configure webhook
-          for (const cmd of webhookCommands) {
-            await testClient.send(cmd);
-          }
+    if (baseUrl && serverToken) {
+      webhook.attempted = true;
 
-          // Get timestamp before sending test command
-          const previousTestEventTs = getLastServerTestEvent(tempServerId) ?? 0;
+      const webhookCommands = getMatchZyWebhookCommands(baseUrl, serverToken, tempServerId);
+      const testClient = new Rcon({
+        host,
+        port: portNum,
+        password,
+        timeout: 5000,
+      });
 
-          // Send test event command
-          await testClient.send('css_te');
+      try {
+        await testClient.connect();
 
+        // Configure webhook so the server knows where to POST test events back to
+        for (const cmd of webhookCommands) {
+          await testClient.send(cmd);
+        }
+
+        const previousTestEventTs = getLastServerTestEvent(tempServerId) ?? 0;
+
+        // Send the test event command and capture the reply so we can detect
+        // "Unknown command 'css_te'" (i.e. MatchZy not loaded) vs a silent timeout.
+        const teReply = await testClient.send('css_te');
+        if (typeof teReply === 'string' && teReply.trim().length > 0) {
+          webhook.rconReply = teReply.trim().slice(0, 500);
+        }
+
+        if (looksLikeUnknownCommand(teReply)) {
+          // MatchZy (or CounterStrikeSharp) isn't loaded on the server.
+          // No point waiting for a callback that will never come.
+          webhook.reason = 'plugin_missing';
+        } else {
           // Wait for test event to arrive (server -> API)
           const timeoutMs = 5000;
           const pollIntervalMs = 250;
@@ -136,30 +212,29 @@ router.post('/test-connection', async (req: Request, res: Response) => {
           while (Date.now() < deadline) {
             const lastTs = getLastServerTestEvent(tempServerId) ?? 0;
             if (lastTs > previousTestEventTs) {
-              serverCanReachApi = true;
+              webhook.reachable = true;
+              webhook.reason = 'ok';
               break;
             }
             await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
           }
-
-          testClient.disconnect();
-        } catch (testError) {
-          log.debug(`Server->API test failed for ${host}:${portNum}`, { error: testError });
-          testClient.disconnect().catch(() => {
-            // Ignore disconnect errors
-          });
         }
-      } else {
-        log.debug(`SERVER_TOKEN not set, skipping server->API test for ${host}:${portNum}`);
+      } catch (testError) {
+        log.debug(`Server->API test failed for ${host}:${portNum}`, { error: testError });
+        webhook.reason = 'rcon_error';
+      } finally {
+        try {
+          await testClient.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
       }
-    } catch (webhookError) {
-      log.warn(`Failed to test server->API connectivity for ${host}:${portNum}`, { error: webhookError });
     }
 
-    const statusCode = rconResult.success ? 200 : 400;
-    return res.status(statusCode).json({
+    return res.status(200).json({
       ...rconResult,
-      serverCanReachApi,
+      serverCanReachApi: webhook.reachable, // legacy field for older clients
+      webhook,
     });
   } catch (error) {
     console.error('Error testing connection:', error);
