@@ -31,7 +31,29 @@ async function checkAdminBySteamId(steamId: string): Promise<boolean> {
   return row?.is_admin === 1;
 }
 
+/**
+ * Short-circuit: when the request carries a valid `x-matchzy-token` header that matches
+ * SERVER_TOKEN, treat it as fully authenticated admin access. This lets same-host M2M
+ * callers (e.g. the cs2-tournament-portal) drive MAT's existing admin API without needing
+ * a Steam session or a new token system.
+ *
+ * The token must be non-empty and must exactly match SERVER_TOKEN. If SERVER_TOKEN is not
+ * configured we never accept the header (fail closed).
+ */
+function hasValidServerToken(req: Request): boolean {
+  const header = req.headers['x-matchzy-token'];
+  const provided = Array.isArray(header) ? header[0] : header;
+  if (!provided) return false;
+  const expected = process.env.SERVER_TOKEN;
+  if (!expected || expected.length === 0) return false;
+  return provided === expected;
+}
+
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  if (hasValidServerToken(req)) {
+    return next();
+  }
+
   if (shouldBlockAdminAsDirectAccess(req)) {
     log.authFailed(req.path, 'Admin access blocked for direct container access (use reverse proxy)');
     res.status(403).json({
